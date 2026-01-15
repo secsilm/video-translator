@@ -184,7 +184,7 @@ def video2audio(video, todir=None) -> str | Path:
     raise Exception(f"Command failed with return code {result.returncode}.")
 
 
-def stt(audio, lang=None, todir=None) -> str | Path:
+def stt(audio, lang=None, todir=None, use_fp16=True) -> str | Path:
     todir = Path(todir if todir else Path(audio).parent)
     tofile = todir / f"{Path(audio).stem}_transcription.json"
     if tofile.exists():
@@ -192,7 +192,7 @@ def stt(audio, lang=None, todir=None) -> str | Path:
             f"Transcription file {tofile} already exists, skipping transcription."
         )
         return tofile
-    result = model.transcribe(str(audio), word_timestamps=False, language=lang)
+    result = model.transcribe(str(audio), word_timestamps=False, language=lang, use_fp16=use_fp16)
     # writer = whisper.utils.WriteSRT(todir)  # type: ignore
     # with open(tofile, "w", encoding="utf8") as f:
     #     writer.write_result(result, f)
@@ -967,6 +967,7 @@ def main(
     filter_segments=False,
     fix_timestamps=True,
     raw_mode=False,
+    use_fp16=True,
 ) -> str | Path:
     original_srt = None
     if not srt:
@@ -976,7 +977,7 @@ def main(
         logger.info(f"Done video2audio, {time.time() - s:.4f} s.")
         logger.info(f"Start stt")
         s = time.time()
-        transcribe_res = stt(audio, lang=lang, todir=todir)
+        transcribe_res = stt(audio, lang=lang, todir=todir, use_fp16=use_fp16)
         logger.info(f"Done stt, {time.time() - s:.4f} s.")
         
         # Raw mode: skip all adjustments
@@ -1068,6 +1069,7 @@ if __name__ == "__main__":
         device = None
         if sys.platform == "darwin":
             device = "mps"
+        use_fp16 = not ('large' in modelpath and device == 'mps')
         model = whisper.load_model(modelpath, device=device)
         logger.info(
             f"Loaded STT model {args.stt_model} from {modelpath}, device={device}."
@@ -1088,4 +1090,5 @@ if __name__ == "__main__":
         filter_segments=args.filter_segments,
         fix_timestamps=not args.no_fix_timestamps,
         raw_mode=args.raw_mode,
+        use_fp16=use_fp16
     )
