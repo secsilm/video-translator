@@ -1,0 +1,22 @@
+[project]
+name = "video-translator"
+version = "0.1.0"
+description = "Upload a video and automatically add Chinese subtitles."
+requires-python = ">=3.11"
+dependencies = [
+    "loguru==0.7.2",
+    "httpx==0.27.0",
+    "openai",
+    "openai-whisper",
+    "python-dotenv",
+    "tqdm",
+    "pydantic",
+]
+
+[project.optional-dependencies]
+mlx = [
+    "mlx-whisper; sys_platform == 'darwin'",
+]
+
+[tool.uv]
+package = false
