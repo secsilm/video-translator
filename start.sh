@@ -1,1 +1,1 @@
-python src/main.py $@
+python main.py ../data/Ilya_-_the_AI_scientist_shaping_the_world.mp4 --stt_model large --lang en --soft-sub --raw
