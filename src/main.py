@@ -103,7 +103,13 @@ def parse_args():
     parser.add_argument("video", help="The video file path or YouTube URL.")
     parser.add_argument("--lang", help="The main language in video.")
     parser.add_argument("--todir", default="../data/", help="The result video dir.")
-    parser.add_argument("--stt_model", default="small", help="The STT model.")
+    parser.add_argument("-m", "--stt_model", default="turbo", help="The STT model.")
+    parser.add_argument(
+        "-x",
+        "--whisperx",
+        action="store_true",
+        help="Use whisperX for speech-to-text (requires whisperx package).",
+    )
     parser.add_argument("--srt", help="The SRT file.")
     parser.add_argument("--tgtlang", default="中文", help="Translate to which lang.")
     parser.add_argument(
@@ -192,7 +198,9 @@ def video2audio(video, todir=None) -> str | Path:
     raise Exception(f"Command failed with return code {result.returncode}.")
 
 
-def stt(audio, lang=None, todir=None, use_fp16=True) -> str | Path:
+def stt(
+    audio, lang=None, todir=None, use_fp16=True, use_whisperx=False
+) -> str | Path:
     todir = Path(todir if todir else Path(audio).parent)
     tofile = todir / f"{Path(audio).stem}_transcription.json"
     if tofile.exists():
@@ -200,15 +208,47 @@ def stt(audio, lang=None, todir=None, use_fp16=True) -> str | Path:
             f"Transcription file {tofile} already exists, skipping transcription."
         )
         return tofile
-    result = model.transcribe(
-        str(audio), word_timestamps=False, language=lang, use_fp16=use_fp16
-    )
+    if use_whisperx:
+        result = model.transcribe(str(audio), language=lang, batch_size=16)
+    else:
+        result = model.transcribe(
+            str(audio), word_timestamps=False, language=lang, fp16=use_fp16
+        )
+
+    # Ensure every segment has a stable id (whisperx may not include it)
+    if isinstance(result, dict) and "segments" in result:
+        for i, seg in enumerate(result["segments"]):
+            if "id" not in seg:
+                seg["id"] = i
     # writer = whisper.utils.WriteSRT(todir)  # type: ignore
     # with open(tofile, "w", encoding="utf8") as f:
     #     writer.write_result(result, f)
     with open(tofile, "w", encoding="utf8") as f:
         json.dump(result, f, ensure_ascii=False, indent=4)
     return tofile
+
+
+def normalize_transcription_ids(transcribe_res_file: str | Path) -> str:
+    """Ensure every segment has a stable id in the transcription JSON file."""
+    with open(transcribe_res_file, "r", encoding="utf8") as f:
+        transcribe_res = json.load(f)
+
+    segments = transcribe_res.get("segments", [])
+    if not segments:
+        return str(transcribe_res_file)
+
+    missing = False
+    for i, seg in enumerate(segments):
+        if "id" not in seg:
+            seg["id"] = i
+            missing = True
+
+    if missing:
+        with open(transcribe_res_file, "w", encoding="utf8") as f:
+            json.dump(transcribe_res, f, ensure_ascii=False, indent=4)
+        logger.info(f"Normalized segment ids in transcription: {transcribe_res_file}")
+
+    return str(transcribe_res_file)
 
 
 def fix_timestamp_anomalies(transcribe_res_file, max_wps=5.0, min_wps=1.0):
@@ -1099,6 +1139,7 @@ def main(
     fix_timestamps=True,
     raw_mode=False,
     use_fp16=True,
+    use_whisperx=False,
 ) -> str | Path:
     original_srt = None
     if not srt:
@@ -1108,8 +1149,17 @@ def main(
         logger.info(f"Done video2audio, {time.time() - s:.4f} s.")
         logger.info(f"Start stt")
         s = time.time()
-        transcribe_res = stt(audio, lang=lang, todir=todir, use_fp16=use_fp16)
+        transcribe_res = stt(
+            audio,
+            lang=lang,
+            todir=todir,
+            use_fp16=use_fp16,
+            use_whisperx=use_whisperx,
+        )
         logger.info(f"Done stt, {time.time() - s:.4f} s.")
+
+        # Normalize ids early to avoid downstream KeyError (e.g., whisperx output)
+        transcribe_res = normalize_transcription_ids(transcribe_res)
 
         # Raw mode: skip all adjustments
         if raw_mode:
@@ -1197,23 +1247,43 @@ if __name__ == "__main__":
             todir = str(video_dir)
             logger.info(f"Created working directory for local video: {todir}")
 
+    use_fp16 = True
     if not args.srt:
-        if args.stt_model == "small":
-            modelpath = "stt_models/whisper/small.pt"
-        elif args.stt_model == "small.en":
-            modelpath = "stt_models/whisper/small.en.pt"
-        elif args.stt_model == "turbo":
-            modelpath = "turbo"
-        else:
-            modelpath = args.stt_model
         device = None
         if sys.platform == "darwin":
             device = "mps"
-        use_fp16 = not ("large" in modelpath and device == "mps")
-        model = whisper.load_model(modelpath, device=device)
-        logger.info(
-            f"Loaded STT model {args.stt_model} from {modelpath}, device={device}."
-        )
+        if args.whisperx:
+            if sys.platform == "darwin":
+                device = "cpu"
+            try:
+                import whisperx  # type: ignore
+            except Exception as e:
+                raise ImportError(
+                    "whisperx is not installed. Install it to use --whisperx."
+                ) from e
+            modelpath = args.stt_model
+            use_fp16 = not ("large" in modelpath and device == "mps")
+            compute_type = "float16" if use_fp16 else "float32"
+            if device == "cpu":
+                compute_type = "int8"
+            model = whisperx.load_model(modelpath, device=device, compute_type=compute_type)
+            logger.info(
+                f"Loaded whisperX STT model {args.stt_model}, device={device}, compute_type={compute_type}."
+            )
+        else:
+            if args.stt_model == "small":
+                modelpath = "stt_models/whisper/small.pt"
+            elif args.stt_model == "small.en":
+                modelpath = "stt_models/whisper/small.en.pt"
+            elif args.stt_model == "turbo":
+                modelpath = "turbo"
+            else:
+                modelpath = args.stt_model
+            use_fp16 = not ("large" in modelpath and device == "mps")
+            model = whisper.load_model(modelpath, device=device)
+            logger.info(
+                f"Loaded STT model {args.stt_model} from {modelpath}, device={device}."
+            )
     main(
         video_path,
         args.lang,
@@ -1231,4 +1301,5 @@ if __name__ == "__main__":
         fix_timestamps=not args.no_fix_timestamps,
         raw_mode=args.raw_mode,
         use_fp16=use_fp16,
+        use_whisperx=args.whisperx,
     )
